@@ -4673,6 +4673,71 @@ esac
 # stream volume: the guest shell has no supported active-A2DP setter, and forcing
 # play/pause or volume=7 caused unwanted playback/volume reduction.
 
+# Local S24 Ultra: apply the benchmarked guest-only SurfaceFlinger timing.
+if [ "${ONEOS_PROFILE:-}" = s-ultra-8650 ] && [ -f /data/oneos_sf_live_timing.sh ]; then
+    (
+        i=0
+        while [ "$i" -lt 60 ]; do
+            # Only the compositor launched by this guest_start instance.
+            [ "$(cat /proc/$SF_PID/comm 2>/dev/null)" = surfaceflinger ] || exit 0
+            [ "$(readlink /proc/$SF_PID/ns/mnt)" = "$(readlink /proc/self/ns/mnt)" ] || exit 0
+            if [ "$(getprop sys.boot_completed)" = 1 ] && [ "$(getprop ro.lineage.version)" = 24.0-20261114-OneOS ] &&
+               [ "$(dumpsys --pid SurfaceFlinger 2>/dev/null | head -n 1)" = "$SF_PID" ] &&
+               [ "$(pidof surfaceflinger)" = "$SF_PID" ]; then
+                if /system/bin/sh /data/oneos_sf_live_timing.sh apply; then
+                    echo "Verified guest SF timing applied at $(date)"
+                    # Guest SF main thread only. Missing marker leaves the kernel default.
+                    if [ -f /data/oneos_sf_hint256.enabled ]; then
+                        (
+                            set -e
+                            [ "$(getprop ro.product.model)" = SM-S928W ] || exit 0
+                            [ "$(getprop ro.build.PDA)" = S928WVLU6EZIF ] || exit 0
+                            [ "$(getprop ro.lineage.version)" = 24.0-20261114-OneOS ] || exit 0
+                            [ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ] || exit 0
+                            same_sf() {
+                                [ "$(pidof surfaceflinger)" = "$SF_PID" ] &&
+                                [ "$(readlink /proc/$SF_PID/ns/mnt)" = "$(readlink /proc/self/ns/mnt)" ] &&
+                                [ "$(cut -d' ' -f22 /proc/$SF_PID/stat)" = "$sf_birth" ]
+                            }
+                            sf_birth=$(cut -d' ' -f22 /proc/$SF_PID/stat)
+                            same_sf || exit 0
+                            sf_check() {
+                                grep -Eq '^policy +: +1$' /proc/$SF_PID/sched &&
+                                grep -Eq '^prio +: +97$' /proc/$SF_PID/sched &&
+                                /system/bin/uclampset -p "$SF_PID" | grep -q "min: $1 max: 1024"
+                            }
+                            sf_check 0 || exit 0
+                            trap 'if same_sf; then /system/bin/uclampset -m 0 -p "$SF_PID"; fi' EXIT
+                            /system/bin/uclampset -m 224 -p "$SF_PID" || exit 1
+                            same_sf || exit 0
+                            sf_check 224 || exit 1
+                            trap - EXIT
+                            echo "Guest SF minimum utilization verified at 224"
+                        ) || echo "Guest SF hint failed verification"
+                    fi
+                    exit 0
+                fi
+            fi
+            i=$((i + 1))
+            sleep 2
+        done
+        echo "Timing skipped: expected guest timing/service not ready"
+    ) </dev/null > /data/oneos_sf_live_timing.log 2>&1 &
+fi
+
+# Local S24 Ultra: persistent guest-only Turnip with failed-boot fallback.
+if [ "${ONEOS_PROFILE:-}" = s-ultra-8650 ] && [ -f /data/oneos-turnip-boot/enabled ]; then
+    /system/bin/sh /data/oneos-turnip-boot/start.sh >> /data/oneos-turnip-boot/persistence.log 2>&1 || echo "[Pivoted Root] Turnip skipped; see persistence.log"
+fi
+# Local S24 Ultra: persistent guest-only Freedreno with failed-boot fallback.
+if [ "${ONEOS_PROFILE:-}" = s-ultra-8650 ] && { [ -f /data/oneos-freedreno-boot/enabled ] || [ -e /data/oneos-freedreno-boot/pending ] || [ -f /data/oneos-freedreno-boot/try-once ]; }; then
+    if (cd /data/oneos-freedreno-boot && sha256sum -c manifest >/dev/null) && /system/bin/sh /data/oneos-freedreno-boot/start.sh >> /data/oneos-freedreno-boot/persistence.log 2>&1; then
+        :
+    else
+        rm -f /data/oneos-freedreno-boot/enabled /data/oneos-freedreno-boot/try-once
+        echo "[Pivoted Root] Freedreno skipped; see persistence.log"
+    fi
+fi
 echo "[Pivoted Root] Launching guest Zygote & SystemServer via zygote_exec..."
 if [ -f /data/oneos_root/enabled ]; then
     /system/bin/sh /data/oneos_runtime.sh pre || exit 3
